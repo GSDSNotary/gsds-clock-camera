@@ -109,6 +109,25 @@ function stopCamera() {
   video.srcObject = null;
   status("Camera stopped.", false);
 }
+function autoCloseCamera() {
+  status("Face captured successfully. Returning to GSDS Clock In/Out...", false);
+
+  document.getElementById("captureBtn").disabled = true;
+  document.getElementById("switchBtn").disabled = true;
+  document.getElementById("permissionBtn").disabled = true;
+
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(track => track.stop());
+  }
+
+  cameraStream = null;
+  cameraReady = false;
+  video.srcObject = null;
+
+  setTimeout(() => {
+    window.close();
+  }, 700);
+}
 async function switchCamera() {
   if (!cameraReady) return;
   const next = cameraFacing === "user" ? "environment" : "user";
@@ -162,21 +181,37 @@ async function captureAverageDescriptor() {
   if(photoDataUrl.length>1000000) throw new Error("Captured photo is too large. Please move closer and try again.");
   return {descriptor:average,photoDataUrl:photoDataUrl};
 }
-window.addEventListener("message", async event=>{
-  if (!window.opener || event.source!==window.opener) return;
-  const data=event.data||{};
-  if (data.nonce!==sessionNonce) return;
-  if (data.type==="GSDS_CAPTURE_FACE") {
+window.addEventListener("message", async event => {
+  if (!window.opener || event.source !== window.opener) return;
+
+  const data = event.data || {};
+  if (data.nonce !== sessionNonce) return;
+
+  if (data.type === "GSDS_CAPTURE_FACE") {
     try {
       status("Capturing three face samples. Please look at the camera...", true);
-      const captured=await captureAverageDescriptor();
-      send("GSDS_FACE_CAPTURED",{requestId:data.requestId,descriptor:captured.descriptor,photoDataUrl:captured.photoDataUrl});
-      status("Face samples captured successfully.", true);
-    } catch(err) {
-      send("GSDS_FACE_CAPTURE_FAILED",{requestId:data.requestId,message:err.message});
-      status("Face capture failed: "+err.message, cameraReady);
+
+      const captured = await captureAverageDescriptor();
+
+      send("GSDS_FACE_CAPTURED", {
+        requestId: data.requestId,
+        descriptor: captured.descriptor,
+        photoDataUrl: captured.photoDataUrl
+      });
+
+      // Automatically close after successful capture
+      autoCloseCamera();
+
+    } catch (err) {
+      send("GSDS_FACE_CAPTURE_FAILED", {
+        requestId: data.requestId,
+        message: err.message
+      });
+
+      status("Face capture failed: " + err.message, cameraReady);
     }
-  } else if (data.type==="GSDS_SWITCH_CAMERA") {
+
+  } else if (data.type === "GSDS_SWITCH_CAMERA") {
     await switchCamera();
   }
 });
