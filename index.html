@@ -76,18 +76,33 @@ async function requestCamera() {
   status("Requesting camera permission...", false);
   try {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error("Camera API unavailable. Open this page using its HTTPS github.io URL in a supported browser.");
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:cameraFacing},width:{ideal:480},height:{ideal:360}}});
-    } catch (firstError) {
-      console.warn("Preferred camera constraints failed; retrying default camera", firstError);
-      stream = await navigator.mediaDevices.getUserMedia({audio:false,video:true});
-    }
-    cameraStream = stream;
+    status("Starting camera and loading recognition models...", false);
+
+    // Start model downloads and camera permission/startup together.
+    // Neither task waits for the other, reducing total startup time.
+    const modelsPromise = loadModels();
+    const cameraPromise = (async function() {
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          audio:false,
+          video:{
+            facingMode:{ideal:cameraFacing},
+            width:{ideal:480},
+            height:{ideal:360},
+            frameRate:{ideal:24,max:30}
+          }
+        });
+      } catch (firstError) {
+        console.warn("Preferred camera constraints failed; retrying default camera", firstError);
+        cameraStream = await navigator.mediaDevices.getUserMedia({audio:false,video:true});
+      }
+      return cameraStream;
+    })();
+
+    const results = await Promise.all([cameraPromise, modelsPromise]);
+    const stream = results[0];
     video.srcObject = stream;
     await video.play();
-    status("Camera connected. Loading facial recognition models...", false);
-    await loadModels();
     cameraReady = true;
     lastDetectionState = '';
     document.getElementById("switchBtn").disabled = false;
@@ -160,13 +175,13 @@ async function runDetectionLoop() {
       state='none'; message='No face detected — position your face in the camera.';
     }
     // Only message the parent when the detection state changes.
-    if (state !== lastDetectionState || state === 'one') {
+    if (state !== lastDetectionState) {
       lastDetectionState=state;
       status(message, true);
     }
   } catch(err) { console.error(err); }
   detecting = false;
-  if (cameraReady) setTimeout(runDetectionLoop, 450);
+  if (cameraReady) setTimeout(runDetectionLoop, 600);
 }
 async function captureAverageDescriptor() {
   if (!cameraReady || !modelsLoaded) throw new Error("Camera and recognition models are not ready.");
@@ -197,7 +212,7 @@ async function captureAverageDescriptor() {
   const ctx=canvas.getContext("2d");
   ctx.translate(canvas.width,0); ctx.scale(-1,1);
   ctx.drawImage(video,0,0,canvas.width,canvas.height);
-  const photoDataUrl=canvas.toDataURL("image/jpeg",0.55);
+  const photoDataUrl=canvas.toDataURL("image/jpeg",0.50);
   if(photoDataUrl.length>700000) throw new Error("Captured photo is too large. Please move closer and try again.");
   return {descriptor:average,photoDataUrl:photoDataUrl};
 }
@@ -244,6 +259,7 @@ document.getElementById("captureBtn").addEventListener("click",()=>{
 });
 document.getElementById("switchBtn").addEventListener("click",switchCamera);
 document.getElementById("closeBtn").addEventListener("click",()=>{stopCamera();window.close();});
+window.addEventListener("pagehide",()=>{stopCamera();});
 window.addEventListener("beforeunload",()=>{stopCamera();send("GSDS_CAMERA_STATUS",{message:"Camera window closed.",ready:false});});
 if (!sessionNonce || !parentOrigin || !/^https:\/\//i.test(parentOrigin)) {
   statusEl.textContent="Invalid camera session. Close this window and reopen it from GSDS Clock In/Out.";
