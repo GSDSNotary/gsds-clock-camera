@@ -112,7 +112,7 @@ async function requestCamera() {
   status("Requesting camera permission...", false);
   try {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error("Camera API unavailable. Open this page using its HTTPS github.io URL in a supported browser.");
-    status(IS_ANDROID ? "Starting Android-optimized camera and recognition..." : "Starting camera and loading recognition models...", false);
+    status(IS_ANDROID ? "Starting camera and recognition..." : "Starting camera and loading recognition models...", false);
 
     // Start model downloads and camera permission/startup together.
     // Neither task waits for the other, reducing total startup time.
