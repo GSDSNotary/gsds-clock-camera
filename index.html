@@ -2,11 +2,23 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://fastly.jsdelivr.net" crossorigin>
 <title>GSDS Secure Camera</title>
-<script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
 <style>
 *{box-sizing:border-box}body{margin:0;padding:16px;background:#eef2f7;font-family:Arial,sans-serif;color:#1f2937}.panel{max-width:520px;margin:0 auto;background:#fff;border-radius:16px;padding:20px;box-shadow:0 4px 18px #0002;text-align:center}h1{color:#064b85;font-size:23px;margin:4px 0 8px}.hint{font-size:13px;line-height:1.5;color:#555}.camera{position:relative;width:100%;aspect-ratio:4/3;background:#111;border-radius:12px;overflow:hidden;margin:16px auto}video{width:100%;height:100%;object-fit:cover;display:block;transform:scaleX(-1)}.status{background:#17202acc;color:#fff;padding:10px;border-radius:8px;font-size:13px;line-height:1.4;min-height:40px}button{border:0;border-radius:8px;padding:12px 16px;margin:5px;background:#0878d1;color:#fff;font-weight:bold;cursor:pointer;min-width:135px}button:disabled{background:#999;cursor:not-allowed}.allow{background:#16803c;width:95%}.danger{background:#9b2525}.small{font-size:11px;color:#777;margin-top:16px}
+
+@media (max-width: 600px) {
+  body { padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom)); }
+  .panel { padding: 14px 12px; border-radius: 12px; box-shadow: 0 2px 9px #0001; }
+  h1 { font-size: 20px; }
+  .camera { margin: 10px auto; }
+  button { min-height: 46px; touch-action: manipulation; }
+  .hint { font-size: 12px; }
+}
+video { background: #111; }
 </style>
 </head>
 <body>
@@ -40,6 +52,30 @@ let captureInProgress = false;
 let pendingCaptureRequestId = '';
 let lastDetectionState = '';
 let closeFallbackTimer = null;
+
+// Android devices vary widely. Use a smaller camera stream and detector input
+// on Android / low-memory phones; the 128-D descriptor and matching threshold
+// remain unchanged on the server.
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const DEVICE_MEMORY_GB = Number(navigator.deviceMemory || 0);
+const LOW_POWER_DEVICE = IS_ANDROID || (DEVICE_MEMORY_GB > 0 && DEVICE_MEMORY_GB <= 4);
+const CAMERA_WIDTH = 480;
+const CAMERA_HEIGHT = 360;
+const CAMERA_FPS = LOW_POWER_DEVICE ? 15 : 20;
+const DETECTOR_INPUT_SIZE = LOW_POWER_DEVICE ? 128 : 160;
+const DETECTION_INTERVAL_MS = LOW_POWER_DEVICE ? 850 : 600;
+let DETECTOR_OPTIONS = null;
+let CAPTURE_DETECTOR_OPTIONS = null;
+function getDetectorOptions() {
+  if (!DETECTOR_OPTIONS) DETECTOR_OPTIONS = new faceapi.TinyFaceDetectorOptions({inputSize: DETECTOR_INPUT_SIZE, scoreThreshold: 0.45});
+  return DETECTOR_OPTIONS;
+}
+// Use the normal 160px detector for the three verification samples to retain
+// face-localization quality; only the continuous preview loop uses 128px on Android.
+function getCaptureDetectorOptions() {
+  if (!CAPTURE_DETECTOR_OPTIONS) CAPTURE_DETECTOR_OPTIONS = new faceapi.TinyFaceDetectorOptions({inputSize: 160, scoreThreshold: 0.45});
+  return CAPTURE_DETECTOR_OPTIONS;
+}
 
 function send(type, extra={}) {
   if (!window.opener || window.opener.closed || !parentOrigin) return;
@@ -76,7 +112,7 @@ async function requestCamera() {
   status("Requesting camera permission...", false);
   try {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error("Camera API unavailable. Open this page using its HTTPS github.io URL in a supported browser.");
-    status("Starting camera and loading recognition models...", false);
+    status(IS_ANDROID ? "Starting Android-optimized camera and recognition..." : "Starting camera and loading recognition models...", false);
 
     // Start model downloads and camera permission/startup together.
     // Neither task waits for the other, reducing total startup time.
@@ -87,14 +123,14 @@ async function requestCamera() {
           audio:false,
           video:{
             facingMode:{ideal:cameraFacing},
-            width:{ideal:480},
-            height:{ideal:360},
-            frameRate:{ideal:24,max:30}
+            width:{ideal:CAMERA_WIDTH, max:CAMERA_WIDTH},
+            height:{ideal:CAMERA_HEIGHT, max:CAMERA_HEIGHT},
+            frameRate:{ideal:CAMERA_FPS,max:CAMERA_FPS}
           }
         });
       } catch (firstError) {
         console.warn("Preferred camera constraints failed; retrying default camera", firstError);
-        cameraStream = await navigator.mediaDevices.getUserMedia({audio:false,video:true});
+        cameraStream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:cameraFacing},width:{ideal:CAMERA_WIDTH},height:{ideal:CAMERA_HEIGHT},frameRate:{ideal:CAMERA_FPS,max:CAMERA_FPS}}});
       }
       return cameraStream;
     })();
@@ -160,11 +196,14 @@ async function switchCamera() {
   }
 }
 async function runDetectionLoop() {
-  if (detecting || captureInProgress || !cameraReady) return;
+  if (detecting || captureInProgress || !cameraReady || document.hidden) {
+    if (cameraReady && document.hidden) setTimeout(runDetectionLoop, 1200);
+    return;
+  }
   detecting = true;
   try {
     const detections = await faceapi.detectAllFaces(
-      video, new faceapi.TinyFaceDetectorOptions({inputSize:160,scoreThreshold:0.45})
+      video, getDetectorOptions()
     );
     let state, message;
     if (detections.length === 1) {
@@ -181,12 +220,12 @@ async function runDetectionLoop() {
     }
   } catch(err) { console.error(err); }
   detecting = false;
-  if (cameraReady) setTimeout(runDetectionLoop, 600);
+  if (cameraReady) setTimeout(runDetectionLoop, DETECTION_INTERVAL_MS);
 }
 async function captureAverageDescriptor() {
   if (!cameraReady || !modelsLoaded) throw new Error("Camera and recognition models are not ready.");
   const samples=[];
-  const options=new faceapi.TinyFaceDetectorOptions({inputSize:160,scoreThreshold:0.45});
+  const options=getCaptureDetectorOptions();
 
   // Keep three samples for a steadier average, but reduce the old 650ms pauses to 100ms.
   for (let i=0;i<3;i++) {
@@ -207,12 +246,20 @@ async function captureAverageDescriptor() {
 
   // Smaller JPEG reduces transfer time; image is validated in Apps Script but not retained.
   const canvas=document.createElement("canvas");
-  canvas.width=Math.min(video.videoWidth || 480,480);
+  canvas.width=Math.min(video.videoWidth || 480,400);
   canvas.height=Math.round(canvas.width*(video.videoHeight || 360)/(video.videoWidth || 480));
   const ctx=canvas.getContext("2d");
   ctx.translate(canvas.width,0); ctx.scale(-1,1);
   ctx.drawImage(video,0,0,canvas.width,canvas.height);
-  const photoDataUrl=canvas.toDataURL("image/jpeg",0.50);
+  const photoBlob = await new Promise((resolve, reject) => {
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("Unable to compress the captured photo.")), "image/jpeg", 0.55);
+  });
+  const photoDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Unable to prepare the captured photo for transfer."));
+    reader.readAsDataURL(photoBlob);
+  });
   if(photoDataUrl.length>700000) throw new Error("Captured photo is too large. Please move closer and try again.");
   return {descriptor:average,photoDataUrl:photoDataUrl};
 }
@@ -249,6 +296,9 @@ window.addEventListener("message", async event=>{
   } else if (data.type==="GSDS_SWITCH_CAMERA") {
     await switchCamera();
   }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && cameraReady && !captureInProgress) runDetectionLoop();
 });
 document.getElementById("permissionBtn").addEventListener("click",requestCamera);
 document.getElementById("captureBtn").addEventListener("click",()=>{
