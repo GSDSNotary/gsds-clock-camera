@@ -36,6 +36,10 @@ let cameraFacing = "user";
 let cameraReady = false;
 let modelsLoaded = false;
 let detecting = false;
+let captureInProgress = false;
+let pendingCaptureRequestId = '';
+let lastDetectionState = '';
+let closeFallbackTimer = null;
 
 function send(type, extra={}) {
   if (!window.opener || window.opener.closed || !parentOrigin) return;
@@ -74,7 +78,7 @@ async function requestCamera() {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error("Camera API unavailable. Open this page using its HTTPS github.io URL in a supported browser.");
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:cameraFacing},width:{ideal:640},height:{ideal:480}}});
+      stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:cameraFacing},width:{ideal:480},height:{ideal:360}}});
     } catch (firstError) {
       console.warn("Preferred camera constraints failed; retrying default camera", firstError);
       stream = await navigator.mediaDevices.getUserMedia({audio:false,video:true});
@@ -85,6 +89,7 @@ async function requestCamera() {
     status("Camera connected. Loading facial recognition models...", false);
     await loadModels();
     cameraReady = true;
+    lastDetectionState = '';
     document.getElementById("switchBtn").disabled = false;
     document.getElementById("captureBtn").disabled = false;
     btn.textContent = "CAMERA READY";
@@ -110,7 +115,8 @@ function stopCamera() {
   status("Camera stopped.", false);
 }
 function autoCloseCamera() {
-  status("Face captured successfully. Returning to GSDS Clock In/Out...", false);
+  if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+  status("Face captured. Returning to GSDS Clock In/Out...", false);
   document.getElementById("captureBtn").disabled = true;
   document.getElementById("switchBtn").disabled = true;
   document.getElementById("permissionBtn").disabled = true;
@@ -118,14 +124,15 @@ function autoCloseCamera() {
   cameraStream = null;
   cameraReady = false;
   video.srcObject = null;
-  setTimeout(() => window.close(), 700);
+  // This page was opened by the attendance page, so the browser permits it to close itself.
+  setTimeout(() => window.close(), 120);
 }
 async function switchCamera() {
   if (!cameraReady) return;
   const next = cameraFacing === "user" ? "environment" : "user";
   const old = cameraStream;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:next},width:{ideal:640},height:{ideal:480}}});
+    const stream = await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:next},width:{ideal:480},height:{ideal:360}}});
     cameraFacing = next;
     cameraStream = stream;
     video.srcObject = stream;
@@ -138,55 +145,92 @@ async function switchCamera() {
   }
 }
 async function runDetectionLoop() {
-  if (detecting || !cameraReady) return;
+  if (detecting || captureInProgress || !cameraReady) return;
   detecting = true;
   try {
-    const detections = await faceapi.detectAllFaces(video,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:0.5}));
-    if (detections.length === 1) status("One face detected — ready for attendance.", true);
-    else if (detections.length > 1) status("Multiple faces detected — only one person may be visible.", true);
-    else status("No face detected — position your face in the camera.", true);
+    const detections = await faceapi.detectAllFaces(
+      video, new faceapi.TinyFaceDetectorOptions({inputSize:160,scoreThreshold:0.45})
+    );
+    let state, message;
+    if (detections.length === 1) {
+      state='one'; message='One face detected — ready for attendance.';
+    } else if (detections.length > 1) {
+      state='many'; message='Multiple faces detected — only one person may be visible.';
+    } else {
+      state='none'; message='No face detected — position your face in the camera.';
+    }
+    // Only message the parent when the detection state changes.
+    if (state !== lastDetectionState || state === 'one') {
+      lastDetectionState=state;
+      status(message, true);
+    }
   } catch(err) { console.error(err); }
   detecting = false;
-  if (cameraReady) setTimeout(runDetectionLoop, 900);
+  if (cameraReady) setTimeout(runDetectionLoop, 450);
 }
 async function captureAverageDescriptor() {
   if (!cameraReady || !modelsLoaded) throw new Error("Camera and recognition models are not ready.");
   const samples=[];
+  const options=new faceapi.TinyFaceDetectorOptions({inputSize:160,scoreThreshold:0.45});
+
+  // Keep three samples for a steadier average, but reduce the old 650ms pauses to 100ms.
   for (let i=0;i<3;i++) {
-    await new Promise(resolve=>setTimeout(resolve,650));
-    const detections=await faceapi.detectAllFaces(video,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:0.5})).withFaceLandmarks().withFaceDescriptors();
-    if (detections.length!==1) throw new Error(detections.length===0 ? "No face detected. Face the camera." : "Multiple faces detected. Only one person should be visible.");
+    if (i) await new Promise(resolve=>setTimeout(resolve,100));
+    const detections=await faceapi.detectAllFaces(video,options)
+      .withFaceLandmarks().withFaceDescriptors();
+    if (detections.length!==1) {
+      throw new Error(detections.length===0 ? "No face detected. Face the camera." : "Multiple faces detected. Only one person should be visible.");
+    }
     samples.push(Array.from(detections[0].descriptor));
   }
-  const average=new Array(128).fill(0);
-  for(let i=0;i<128;i++) { for(let j=0;j<samples.length;j++) average[i]+=samples[j][i]; average[i]/=samples.length; }
 
-  // Capture a compressed still image from the same live camera frame.
+  const average=new Array(128).fill(0);
+  for(let i=0;i<128;i++) {
+    for(let j=0;j<samples.length;j++) average[i]+=samples[j][i];
+    average[i]/=samples.length;
+  }
+
+  // Smaller JPEG reduces transfer time; image is validated in Apps Script but not retained.
   const canvas=document.createElement("canvas");
-  canvas.width=Math.min(video.videoWidth || 640,640);
-  canvas.height=Math.round(canvas.width*(video.videoHeight || 480)/(video.videoWidth || 640));
+  canvas.width=Math.min(video.videoWidth || 480,480);
+  canvas.height=Math.round(canvas.width*(video.videoHeight || 360)/(video.videoWidth || 480));
   const ctx=canvas.getContext("2d");
-  // Mirror the saved photo to match the preview orientation.
   ctx.translate(canvas.width,0); ctx.scale(-1,1);
   ctx.drawImage(video,0,0,canvas.width,canvas.height);
-  const photoDataUrl=canvas.toDataURL("image/jpeg",0.68);
-  if(photoDataUrl.length>1000000) throw new Error("Captured photo is too large. Please move closer and try again.");
+  const photoDataUrl=canvas.toDataURL("image/jpeg",0.55);
+  if(photoDataUrl.length>700000) throw new Error("Captured photo is too large. Please move closer and try again.");
   return {descriptor:average,photoDataUrl:photoDataUrl};
 }
 window.addEventListener("message", async event=>{
   if (!window.opener || event.source!==window.opener) return;
   const data=event.data||{};
   if (data.nonce!==sessionNonce) return;
+
   if (data.type==="GSDS_CAPTURE_FACE") {
+    if (captureInProgress) return;
+    captureInProgress = true;
     try {
-      status("Capturing three face samples. Please look at the camera...", true);
+      status("Capturing face samples and photo...", true);
       const captured=await captureAverageDescriptor();
+      pendingCaptureRequestId=data.requestId;
       send("GSDS_FACE_CAPTURED",{requestId:data.requestId,descriptor:captured.descriptor,photoDataUrl:captured.photoDataUrl});
-      autoCloseCamera();
+      status("Photo sent. Closing camera...", true);
+      // Fallback close if the parent acknowledgement is delayed or lost.
+      closeFallbackTimer=setTimeout(function() {
+        if (pendingCaptureRequestId===data.requestId) {
+          pendingCaptureRequestId='';
+          autoCloseCamera();
+        }
+      },900);
     } catch(err) {
+      captureInProgress = false;
       send("GSDS_FACE_CAPTURE_FAILED",{requestId:data.requestId,message:err.message});
       status("Face capture failed: "+err.message, cameraReady);
+      runDetectionLoop();
     }
+  } else if (data.type==="GSDS_CAPTURE_RECEIVED" && data.requestId===pendingCaptureRequestId) {
+    pendingCaptureRequestId='';
+    autoCloseCamera();
   } else if (data.type==="GSDS_SWITCH_CAMERA") {
     await switchCamera();
   }
@@ -206,6 +250,9 @@ if (!sessionNonce || !parentOrigin || !/^https:\/\//i.test(parentOrigin)) {
   document.getElementById("permissionBtn").disabled=true;
 } else {
   send("GSDS_CAMERA_WINDOW_READY");
+  // Start automatically. If permission was previously granted, no extra click is needed.
+  // If the browser asks for permission, the employee only needs to approve the prompt.
+  window.addEventListener("load", requestCamera, {once:true});
 }
 </script>
 </body>
